@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <title>Plotly Pairs Plot Tool</title>
+    <script src="https://cdn.plot.ly/plotly-2.24.1.min.js"></script>
+    <style>
+        body { font-family: sans-serif; padding: 20px; line-height: 1.6; }
+        #drop-zone { border: 2px dashed #007bff; padding: 30px; text-align: center; background: #f8f9fa; cursor: pointer; }
+        #myPlot { margin-top: 30px; width: 100%; height: 85vh; }
+    </style>
+</head>
+<body>
+
+    <h2>Correlation Chart (Pairs Plot)</h2>
+    <div id="drop-zone" onclick="document.getElementById('csvFile').click()">
+        Select a file or drag and drop it here
+        <input type="file" id="csvFile" accept=".csv" style="display:none" />
+    </div>
+
+    <div id="myPlot"></div>
+
+    <script>
+        document.getElementById('csvFile').addEventListener('change', function(e) {
+            const file = e.target.files[0];
+            if (!file) return;
+
+            const reader = new FileReader();
+            reader.onload = function(event) {
+                const text = event.target.result;
+                // Parse CSV text into a structured object
+                const rows = text.trim().split(/\r?\n/);
+                const headers = rows[0].split(',').map(h => h.trim());
+
+                const data = {};
+                headers.forEach(h => data[h] = []);
+
+                for (let i = 1; i < rows.length; i++) {
+                    const values = rows[i].split(',');
+                    headers.forEach((h, idx) => {
+                        const val = parseFloat(values[idx]);
+                        // Ensure only numeric values are added to the dataset
+                        if (!isNaN(val)) data[h].push(val);
+                    });
+                }
+                drawPairsPlot(data, headers);
+            };
+            reader.readAsText(file);
+        });
+
+/**
+ * Calculates the Pearson correlation coefficient between two arrays.
+ */
+function calculateCorrelation(x, y) {
+    const n = x.length;
+    const meanX = x.reduce((a, b) => a + b) / n;
+    const meanY = y.reduce((a, b) => a + b) / n;
+    const num = x.reduce((sum, v, i) => sum + (v - meanX) * (y[i] - meanY), 0);
+    const den = Math.sqrt(x.reduce((s, v) => s + (v - meanX)**2, 0) * y.reduce((s, v) => s + (v - meanY)**2, 0));
+    return num / den;
+}
+
+/**
+ * Renders a pairs plot (Scatterplot Matrix) using Plotly.js.
+ */
+function drawPairsPlot(data, cols) {
+    const n = cols.length;
+    const traces = [];
+    const layout = {
+        grid: { rows: n, columns: n, pattern: 'independent' },
+        template: 'plotly_white',
+        showlegend: false,
+        font: { size: 10 },
+        margin: { t: 50, b: 50, l: 80, r: 20 }
+    };
+
+          for (let i = 0; i < n; i++) {
+              for (let j = 0; j < n; j++) {
+                  const plotIdx = (i * n) + j + 1;
+                  const xAxisKey = 'xaxis' + plotIdx;
+                  const yAxisKey = 'yaxis' + plotIdx;
+
+            // Initialize layout objects to prevent 'undefined' errors
+            layout[xAxisKey] = layout[xAxisKey] || {};
+            layout[yAxisKey] = layout[yAxisKey] || {};
+
+            if (i === j) { 
+                // Diagonal: Display Histogram for variable distribution
+                traces.push({
+                    x: data[cols[i]], type: 'histogram',
+                    xaxis: 'x' + plotIdx, yaxis: 'y' + plotIdx,
+                    marker: { color: '#bdc3c7' }
+                });
+            } else if (i > j) { 
+                // Lower Triangle: Display Scatter plot for relationship between variables
+                traces.push({
+                    x: data[cols[j]], y: data[cols[i]],
+                    mode: 'markers', type: 'scatter',
+                    xaxis: 'x' + plotIdx, yaxis: 'y' + plotIdx,
+                    marker: { color: '#2c3e50', size: 4 }
+                });
+            } else { 
+                // Upper Triangle: Display Correlation Coefficient text
+                const r = calculateCorrelation(data[cols[i]], data[cols[j]]);
+                traces.push({
+                    x: [0.5], y: [0.5], text: [r.toFixed(2)],
+                    mode: 'text', type: 'scatter',
+                    xaxis: 'x' + plotIdx, yaxis: 'y' + plotIdx,
+                    textfont: { 
+                        size: 12 + (Math.abs(r) * 10), 
+                        color: Math.abs(r) > 0.7 ? 'red' : 'black' 
+                    }
+                });
+                // Hide axes for text-only subplots
+                Object.assign(layout[xAxisKey], { showticklabels: false, showgrid: false, zeroline: false });
+                Object.assign(layout[yAxisKey], { showticklabels: false, showgrid: false, zeroline: false });
+            }
+
+            // Assign titles to the outer edges of the grid
+            if (j === 0) layout[yAxisKey].title = { text: cols[i], font: { size: 12, data: "bold" } };
+            if (i === n - 1) layout[xAxisKey].title = { text: cols[j], font: { size: 12, data: "bold" } };
+        }
+    }
+
+          Plotly.newPlot('myPlot', traces, layout, { responsive: true });
+      }
+    </script>
+</body>
+</html>

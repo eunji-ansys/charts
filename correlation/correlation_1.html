@@ -1,0 +1,315 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Correlation Pair Plot (CSV, no d3)</title>
+  <script src="https://cdn.plot.ly/plotly-2.27.0.min.js"></script>
+  <style>
+    body { font-family: Arial, sans-serif; margin: 10px; }
+    #chart { width: 100%; height: 90vh; }
+    #status { white-space: pre-wrap; margin: 8px 0; }
+  </style>
+</head>
+<body>
+
+<h3>Correlation Pair Plot (Load CSV)</h3>
+<input type="file" id="csvInput" accept=".csv" />
+<div id="status"></div>
+<div id="chart"></div>
+
+<script>
+/* ============================ CONFIG ============================ */
+const MAX_COLS        = 20;     // Pair plots are O(n^2). Keep this small.
+const MAX_SCATTER_PTS = 250;    // Downsample points per scatter cell
+const GAP             = 0.008;  // Gap between cells in paper coordinates
+/* ================================================================= */
+
+const statusEl = document.getElementById("status");
+function status(msg){ statusEl.textContent = msg; }
+
+/* ------------------------- CSV parsing -------------------------- */
+/**
+ * Simple numeric CSV parser (no quoted commas).
+ * Keeps only finite numeric values.
+ */
+function parseCsvSimple(text) {
+  const lines = text.split(/\r?\n/).filter(l => l.trim().length > 0);
+  if (lines.length < 2) throw new Error("CSV has no data rows");
+
+  const header = lines[0].split(",").map(s => s.trim());
+  const cols = {};
+  header.forEach(h => cols[h] = []);
+
+  for (let i = 1; i < lines.length; i++) {
+    const parts = lines[i].split(",");
+    if (parts.length !== header.length) continue;
+
+    for (let c = 0; c < header.length; c++) {
+      const v = Number(parts[c]);
+      if (Number.isFinite(v)) cols[header[c]].push(v);
+    }
+  }
+  return { header, cols };
+}
+
+/* -------------------------- statistics -------------------------- */
+function mean(a){ return a.reduce((s,v)=>s+v,0)/a.length; }
+
+function pearson(x,y){
+  const n = Math.min(x.length, y.length);
+  const xx = x.slice(0,n), yy = y.slice(0,n);
+  const mx = mean(xx), my = mean(yy);
+
+  let num = 0, dx2 = 0, dy2 = 0;
+  for(let i=0; i<n; i++){
+    const dx = xx[i] - mx;
+    const dy = yy[i] - my;
+    num += dx * dy;
+    dx2 += dx * dx;
+    dy2 += dy * dy;
+  }
+  const den = Math.sqrt(dx2 * dy2) || 1e-12;
+  return num / den;
+}
+
+function corrMatrix(cols, data){
+  const n = cols.length;
+  const C = [...Array(n)].map(() => Array(n).fill(0));
+  for(let i=0; i<n; i++)
+    for(let j=0; j<n; j++)
+      C[i][j] = pearson(data[cols[i]], data[cols[j]]);
+  return C;
+}
+
+/* ----------------------- util / rendering ----------------------- */
+function downsample(arr, maxN){
+  if(arr.length <= maxN) return arr;
+  const step = Math.floor(arr.length / maxN);
+  const out = [];
+  for(let i=0; i<arr.length; i+=step){
+    out.push(arr[i]);
+    if(out.length >= maxN) break;
+  }
+  return out;
+}
+
+/* Simple diverging color mapping for correlation [-1, 1] */
+function rdBu(r){
+  r = Math.max(-1, Math.min(1, r));
+  const blue=[33,102,172], white=[255,255,255], red=[178,24,43];
+  const lerp=(a,b,t)=>Math.round(a+(b-a)*t);
+
+  let c;
+  if(r < 0){
+    const t = r + 1; // [-1..0] -> [0..1]
+    c=[lerp(blue[0],white[0],t), lerp(blue[1],white[1],t), lerp(blue[2],white[2],t)];
+  } else {
+    const t = r;     // [0..1] -> [0..1]
+    c=[lerp(white[0],red[0],t), lerp(white[1],red[1],t), lerp(white[2],red[2],t)];
+  }
+  return `rgb(${c.join(",")})`;
+}
+
+/* ---------------------- pair plot builder ----------------------- */
+/**
+ * Change requested:
+ * - Do NOT use per-axis titles for CSV headers (they appear centered in each subplot domain).
+ * - Instead, render headers as annotations:
+ *   - Top row: column names
+ *   - Left column: row names
+ */
+function buildPairPlot(divId, data, cols){
+  const n = cols.length;
+  const C = corrMatrix(cols, data);
+  const cell = (1 - GAP*(n-1)) / n;
+
+  const layout = {
+    title: `Correlation Pair Plot (n=${n})`,
+    // Give room for header annotations
+    margin: { l: 170, r: 30, t: 120, b: 90 },
+    showlegend: false,
+    annotations: [],
+    shapes: []
+  };
+
+  const traces = [];
+
+  // Plotly axis naming helpers: xaxis, xaxis2, ...
+  const axisName = (prefix, i) => (i === 1 ? prefix : prefix + i);
+  const refName  = (prefix, i) => (i === 1 ? prefix : prefix + i);
+
+  // Cache centers for top headers and left headers
+  const topHeaderCenters = [];
+  const leftHeaderCenters = [];
+
+  for(let r=0; r<n; r++){
+    for(let c=0; c<n; c++){
+      const idx = r*n + c + 1;
+
+      const x0 = c*(cell + GAP);
+      const x1 = x0 + cell;
+      const y1 = 1 - r*(cell + GAP);
+      const y0 = y1 - cell;
+
+      // Record centers for header annotations once
+      if (r === 0) topHeaderCenters[c] = (x0 + x1) / 2;
+      if (c === 0) leftHeaderCenters[r] = (y0 + y1) / 2;
+
+      // Axes for this cell
+      layout[axisName("xaxis", idx)] = {
+        domain: [x0, x1],
+        showgrid: false,
+        zeroline: false,
+        ticks: "",
+        showticklabels: (r === n - 1),
+        // IMPORTANT: remove per-axis title to avoid "middle" titles
+        title: ""
+      };
+
+      layout[axisName("yaxis", idx)] = {
+        domain: [y0, y1],
+        showgrid: false,
+        zeroline: false,
+        ticks: "",
+        showticklabels: (c === 0),
+        // IMPORTANT: remove per-axis title to avoid "middle" titles
+        title: ""
+      };
+
+      const xr = refName("x", idx);
+      const yr = refName("y", idx);
+
+      if(r === c){
+        // Diagonal: histogram
+        traces.push({
+          type: "histogram",
+          x: data[cols[c]],
+          xaxis: xr, yaxis: yr,
+          nbinsx: 18,
+          marker: { opacity: 0.85 },
+          hovertemplate: `${cols[c]}<br>count=%{y}<extra></extra>`
+        });
+      } else if(r > c){
+        // Lower triangle: scatter (downsampled)
+        const x = downsample(data[cols[c]], MAX_SCATTER_PTS);
+        const y = downsample(data[cols[r]], MAX_SCATTER_PTS);
+        traces.push({
+          type: "scattergl",
+          mode: "markers",
+          x, y,
+          xaxis: xr, yaxis: yr,
+          marker: { size: 4, opacity: 0.55 },
+          hovertemplate: `${cols[c]}=%{x:.3f}<br>${cols[r]}=%{y:.3f}<extra></extra>`
+        });
+      } else {
+        // Upper triangle: colored cell + correlation text (paper coords)
+        const corr = C[r][c];
+
+        layout.shapes.push({
+          type: "rect",
+          xref: "paper", yref: "paper",
+          x0, x1, y0, y1,
+          fillcolor: rdBu(corr),
+          line: { width: 0 }
+        });
+
+        layout.annotations.push({
+          xref: "paper", yref: "paper",
+          x: (x0 + x1) / 2,
+          y: (y0 + y1) / 2,
+          text: corr.toFixed(2),
+          showarrow: false,
+          font: { size: 12 }
+        });
+      }
+    }
+  }
+
+  // --- Header annotations (CSV headers) ---
+  // Top headers: one per column
+  for (let c = 0; c < n; c++) {
+    layout.annotations.push({
+      xref: "paper", yref: "paper",
+      x: topHeaderCenters[c],
+      y: 1.06,                 // slightly above the grid
+      text: cols[c],
+      showarrow: false,
+      font: { size: 12 },
+      xanchor: "center",
+      yanchor: "bottom"
+    });
+  }
+
+  // Left headers: one per row
+  for (let r = 0; r < n; r++) {
+    layout.annotations.push({
+      xref: "paper", yref: "paper",
+      x: -0.06,                // slightly left of the grid
+      y: leftHeaderCenters[r],
+      text: cols[r],
+      showarrow: false,
+      font: { size: 12 },
+      xanchor: "right",
+      yanchor: "middle"
+    });
+  }
+
+  // Optional: shared/global axis labels (keep if you want)
+  layout.annotations.push({
+    xref: "paper", yref: "paper",
+    x: 0.5, y: -0.06,
+    text: "X Axis: Variables",
+    showarrow: false,
+    font: { size: 14 },
+    xanchor: "center",
+    yanchor: "top"
+  });
+
+  layout.annotations.push({
+    xref: "paper", yref: "paper",
+    x: -0.12, y: 0.5,
+    text: "Y Axis: Variables",
+    textangle: -90,
+    showarrow: false,
+    font: { size: 14 },
+    xanchor: "right",
+    yanchor: "middle"
+  });
+
+  Plotly.newPlot(divId, traces, layout, { responsive: true });
+}
+
+/* ---------------------------- wire ----------------------------- */
+document.getElementById("csvInput").addEventListener("change", e => {
+  const file = e.target.files[0];
+  if(!file) return;
+
+  status(`Loading CSV...\n${file.name} (${file.size} bytes)`);
+  Plotly.purge("chart");
+
+  const reader = new FileReader();
+  reader.onerror = () => status("FileReader error: " + (reader.error?.name || "unknown"));
+
+  reader.onload = evt => {
+    try{
+      const { header, cols } = parseCsvSimple(evt.target.result);
+      const useCols = header.slice(0, MAX_COLS);
+
+      const rows = cols[useCols[0]]?.length ?? 0;
+      if(rows === 0) throw new Error("No numeric rows parsed");
+
+      status(`Parsed OK.\ncols=${useCols.length}\nrows=${rows}\nRendering...`);
+      buildPairPlot("chart", cols, useCols);
+      status(`Done.\ncols=${useCols.length}\nrows=${rows}`);
+    } catch(err){
+      status("CSV parse/render failed: " + (err?.message || String(err)));
+      console.error(err);
+    }
+  };
+
+  reader.readAsText(file);
+});
+</script>
+
+</body>
+</html>

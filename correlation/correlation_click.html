@@ -1,0 +1,181 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Correlation Explorer (CSV)</title>
+  <script src="https://cdn.plot.ly/plotly-2.27.0.min.js"></script>
+  <style>
+    body { font-family: Arial, sans-serif; margin: 10px; }
+    #wrap { display: flex; gap: 12px; }
+    #heat { width: 52vw; height: 85vh; }
+    #scat { width: 43vw; height: 85vh; }
+    #status { white-space: pre-wrap; margin: 8px 0; }
+  </style>
+</head>
+<body>
+
+<h3>Correlation Explorer (Load CSV)</h3>
+<input type="file" id="csvInput" accept=".csv" />
+<div id="status"></div>
+
+<div id="wrap">
+  <div id="heat"></div>
+  <div id="scat"></div>
+</div>
+
+<script>
+/* ================= SAFE PARAMS ================= */
+const MAX_COLS       = 8;     // heatmap에 포함할 최대 컬럼 수
+const SCATTER_POINTS = 300;   // scatter 다운샘플 포인트 수
+/* ============================================== */
+
+const statusEl = document.getElementById("status");
+function status(msg){ statusEl.textContent = msg; }
+
+/* Minimal CSV parser (no quoted commas). Numeric CSV에 적합 */
+function parseCsvSimple(text) {
+  const lines = text.split(/\r?\n/).filter(l => l.trim().length > 0);
+  if (lines.length < 2) throw new Error("CSV has no data rows");
+
+  const header = lines[0].split(",").map(s => s.trim());
+  const cols = {};
+  header.forEach(h => cols[h] = []);
+
+  for (let i = 1; i < lines.length; i++) {
+    const parts = lines[i].split(",");
+    if (parts.length !== header.length) continue;
+    for (let c = 0; c < header.length; c++) {
+      const v = Number(parts[c]);
+      if (Number.isFinite(v)) cols[header[c]].push(v);
+    }
+  }
+  return { header, cols };
+}
+
+function mean(a){ return a.reduce((s,v)=>s+v,0)/a.length; }
+function pearson(x,y){
+  const mx=mean(x), my=mean(y);
+  let num=0, dx2=0, dy2=0;
+  for(let i=0;i<x.length;i++){
+    const dx=x[i]-mx, dy=y[i]-my;
+    num+=dx*dy; dx2+=dx*dx; dy2+=dy*dy;
+  }
+  const den = Math.sqrt(dx2*dy2) || 1e-12;
+  return num/den;
+}
+function corrMatrix(cols,data){
+  const n=cols.length;
+  const C=[...Array(n)].map(()=>Array(n).fill(0));
+  for(let i=0;i<n;i++)
+    for(let j=0;j<n;j++)
+      C[i][j]=pearson(data[cols[i]],data[cols[j]]);
+  return C;
+}
+
+function downsamplePair(x, y, maxN){
+  const n = Math.min(x.length, y.length);
+  if(n <= maxN) return {x: x.slice(0,n), y: y.slice(0,n)};
+  const step = Math.floor(n / maxN);
+  const xx = [], yy = [];
+  for(let i=0;i<n;i+=step){
+    xx.push(x[i]); yy.push(y[i]);
+    if(xx.length >= maxN) break;
+  }
+  return {x: xx, y: yy};
+}
+
+function renderHeatmap(cols, data){
+  const C = corrMatrix(cols, data);
+  const n = cols.length;
+
+  // customdata에 (row, col) 인덱스를 넣어 클릭 시 pair를 알 수 있게 함
+  const customdata = Array.from({length:n}, (_, r) =>
+    Array.from({length:n}, (_, c) => [r, c])
+  );
+
+  Plotly.newPlot("heat", [{
+    type: "heatmap",
+    z: C,
+    x: cols,
+    y: cols,
+    zmin: -1, zmax: 1,
+    colorscale: "RdBu",
+    showscale: true,
+    customdata,
+    hovertemplate: "%{y} vs %{x}<br>corr=%{z:.2f}<extra></extra>"
+  }], {
+    title: "Correlation Heatmap (click a cell)",
+    margin: {l:120, r:20, t:60, b:120},
+  }, {responsive: true});
+}
+
+function renderScatter(xName, yName, data){
+  const x0 = data[xName];
+  const y0 = data[yName];
+  const {x, y} = downsamplePair(x0, y0, SCATTER_POINTS);
+
+  Plotly.newPlot("scat", [{
+    type: "scattergl",
+    mode: "markers",
+    x, y,
+    marker: {size: 4, opacity: 0.6},
+    hovertemplate: `${xName}=%{x:.3f}<br>${yName}=%{y:.3f}<extra></extra>`
+  }], {
+    title: `${yName} vs ${xName} (n<=${SCATTER_POINTS})`,
+    xaxis: {title: xName},
+    yaxis: {title: yName},
+    margin: {l:70, r:20, t:60, b:60},
+  }, {responsive: true});
+}
+
+document.getElementById("csvInput").addEventListener("change", e => {
+  const file = e.target.files[0];
+  if(!file) return;
+
+  status(`Loading CSV...\n${file.name} (${file.size} bytes)`);
+
+  const reader = new FileReader();
+  reader.onerror = () => status("FileReader error: " + (reader.error?.name || "unknown"));
+  reader.onload = evt => {
+    try{
+      const { header, cols } = parseCsvSimple(evt.target.result);
+
+      const useCols = header.slice(0, MAX_COLS);
+      const rows = cols[useCols[0]]?.length ?? 0;
+      if(rows === 0) throw new Error("No numeric rows parsed");
+
+      status(`Parsed OK.\ncols=${useCols.length}\nrows=${rows}\nRendering heatmap...`);
+
+      renderHeatmap(useCols, cols);
+
+      // 기본 scatter: (0,1) pair
+      if(useCols.length >= 2){
+        renderScatter(useCols[0], useCols[1], cols);
+      } else {
+        document.getElementById("scat").innerHTML = "Need at least 2 columns.";
+      }
+
+      // 클릭 이벤트로 scatter 갱신
+      const heatDiv = document.getElementById("heat");
+      heatDiv.on("plotly_click", (ev) => {
+        const cd = ev.points?.[0]?.customdata;
+        if(!cd) return;
+        const r = cd[0], c = cd[1];
+        const xName = useCols[c];
+        const yName = useCols[r];
+        renderScatter(xName, yName, cols);
+      });
+
+      status(`Done.\nClick a heatmap cell to update scatter.`);
+
+    } catch(err){
+      status("CSV parse/render failed: " + (err?.message || String(err)));
+      console.error(err);
+    }
+  };
+  reader.readAsText(file);
+});
+</script>
+
+</body>
+</html>

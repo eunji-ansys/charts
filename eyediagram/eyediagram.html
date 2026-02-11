@@ -1,0 +1,274 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Statistical Eye Diagram Viewer (MATLAB-style)</title>
+  <script src="https://cdn.plot.ly/plotly-2.30.0.min.js"></script>
+  <style>
+    body { font-family: Arial, sans-serif; margin: 16px; }
+    #plot { width: 100%; height: 78vh; }
+    .row { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; margin-bottom: 12px; }
+    label { display: inline-flex; gap: 8px; align-items: center; }
+    input[type="number"] { width: 92px; }
+    select { height: 28px; }
+    .hint { color: #555; font-size: 12px; margin-top: 6px; }
+  </style>
+</head>
+<body>
+  <h2>Statistical Eye Diagram Viewer (Heatmap + Rainbow Contour, MATLAB-style)</h2>
+
+  <div class="row">
+    <label>CSV 파일:
+      <input id="file" type="file" accept=".csv" />
+    </label>
+
+    <label>
+      <input id="shift0" type="checkbox" checked />
+      Shift time to 0
+    </label>
+
+    <label>
+      <input id="useLog" type="checkbox" checked />
+      log10(density)
+    </label>
+
+    <label>Time unit:
+      <select id="timeUnit">
+        <option value="s">s</option>
+        <option value="ns">ns</option>
+        <option value="ps" selected>ps</option>
+      </select>
+    </label>
+
+    <label>Low cutoff (log):
+      <input id="cutoff" type="number" value="-25" step="0.5" />
+    </label>
+
+    <label>caxis zmin/zmax:
+      <input id="zmin" type="number" value="-6" step="0.5" />
+      /
+      <input id="zmax" type="number" value="-1" step="0.5" />
+    </label>
+
+    <label>Contour levels:
+      <input id="levels" type="number" value="12" min="2" max="40" step="1" />
+    </label>
+
+    <label>
+      <input id="reverseJet" type="checkbox" />
+      Reverse Jet
+    </label>
+
+    <button id="render">Render</button>
+  </div>
+
+  <div class="hint">
+    추천: log10 체크 ON, cutoff=-25, zmin=-25, zmax=-5, contour 10~15.
+    화면이 너무 빨갛게 포화되면 zmax를 더 낮게(-6~-8) 조정하세요.
+  </div>
+
+  <div id="plot"></div>
+
+<script>
+function parseVoltageHeader(headerCell) {
+  const m = headerCell.match(/V\(([-+0-9.eE]+)\)/);
+  if (!m) return NaN;
+  return Number(m[1]);
+}
+
+function transpose(mat) {
+  const rows = mat.length;
+  const cols = mat[0].length;
+  const out = Array.from({ length: cols }, () => Array(rows));
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) out[c][r] = mat[r][c];
+  }
+  return out;
+}
+
+function detectHeaderIndex(lines) {
+  // Find first numeric line; header is one line above.
+  for (let i = 0; i < lines.length; i++) {
+    const s = lines[i].trim();
+    if (/^[-+]?\d/.test(s)) return i - 1;
+  }
+  return -1;
+}
+
+function detectIfAlreadyLog(Z) {
+  // If any negative finite values exist, likely already in log domain.
+  for (let r = 0; r < Z.length; r++) {
+    for (let c = 0; c < Z[r].length; c++) {
+      const v = Z[r][c];
+      if (Number.isFinite(v) && v < 0) return true;
+    }
+  }
+  return false;
+}
+
+function toLog10(Z) {
+  return Z.map(row => row.map(v => (v > 0 ? Math.log10(v) : NaN)));
+}
+
+function exp10(Z) {
+  return Z.map(row => row.map(v => (Number.isFinite(v) ? Math.pow(10, v) : NaN)));
+}
+
+function applyLowCutoffLog(Zlog, cutoff) {
+  // values below cutoff -> NaN (transparent -> white background 느낌)
+  return Zlog.map(row =>
+    row.map(v => (Number.isFinite(v) && v < cutoff) ? NaN : v)
+  );
+}
+
+function convertTime(times_s, unit) {
+  const scale = (unit === "ps") ? 1e12 : (unit === "ns") ? 1e9 : 1.0;
+  return times_s.map(t => t * scale);
+}
+
+async function renderEyeFromText(text) {
+  const shift0 = document.getElementById("shift0").checked;
+  const useLog = document.getElementById("useLog").checked;
+  const timeUnit = document.getElementById("timeUnit").value;
+  const cutoff = Number(document.getElementById("cutoff").value);
+  const zmin = Number(document.getElementById("zmin").value);
+  const zmax = Number(document.getElementById("zmax").value);
+  const levelsN = Number(document.getElementById("levels").value);
+  const reverseJet = document.getElementById("reverseJet").checked;
+
+  const lines = text.split(/\r?\n/).filter(l => l.trim().length > 0);
+  const headerIdx = detectHeaderIndex(lines);
+  if (headerIdx < 0) throw new Error("Header row not found. Is this a Statistical Eye CSV?");
+
+  const header = lines[headerIdx].split(",").map(s => s.trim());
+  if (header[0].toLowerCase() !== "time") throw new Error("Expected first column to be Time.");
+
+  const voltages = header.slice(1).map(parseVoltageHeader);
+  if (!voltages.every(v => Number.isFinite(v))) {
+    throw new Error("Voltage headers V(...) could not be parsed.");
+  }
+
+  // Parse numeric rows
+  const rows = [];
+  for (let i = headerIdx + 1; i < lines.length; i++) {
+    const parts = lines[i].split(",").map(s => s.trim());
+    if (parts.length !== header.length) continue;
+    const nums = parts.map(x => Number(x));
+    if (!Number.isFinite(nums[0])) continue;
+    rows.push(nums);
+  }
+  if (rows.length === 0) throw new Error("No numeric rows found.");
+
+  // times in seconds (assumed from file)
+  let times = rows.map(r => r[0]);
+  if (shift0) {
+    const tmin = Math.min(...times);
+    times = times.map(t => t - tmin);
+  }
+  // convert to unit
+  times = convertTime(times, timeUnit);
+
+  // Z_time_voltage: (time_bins x voltage_bins)
+  const Ztv = rows.map(r => r.slice(1));
+  // Transpose for plotting: y=voltages, x=times => Z (voltage_bins x time_bins)
+  let Z = transpose(Ztv);
+
+  // Decide if file values are already log
+  const alreadyLog = detectIfAlreadyLog(Z);
+
+  // Build display matrix
+  // - If useLog: want log domain
+  // - else: want linear domain
+  let Zdisp;
+  let cbarLabel;
+
+  if (useLog) {
+    if (alreadyLog) {
+      Zdisp = Z;
+      cbarLabel = "log(density) (as in file)";
+    } else {
+      Zdisp = toLog10(Z);
+      cbarLabel = "log10(density)";
+    }
+
+    // MATLAB-like: low-density cutoff -> NaN to whiten background
+    Zdisp = applyLowCutoffLog(Zdisp, cutoff);
+
+  } else {
+    if (alreadyLog) {
+      // invert log10 assumption for a linear view
+      Zdisp = exp10(Z);
+      cbarLabel = "density (linear) = 10^(value) (assumed)";
+    } else {
+      Zdisp = Z;
+      cbarLabel = "density (linear)";
+    }
+    // For linear view, we generally do NOT cutoff like log; leave as-is.
+  }
+
+  const heat = {
+    type: "heatmap",
+    x: times,
+    y: voltages,
+    z: Zdisp,
+
+    // MATLAB 'colormap(jet)' feel
+    colorscale: "Jet",
+    reversescale: reverseJet,
+
+    // MATLAB shading interp 느낌
+    zsmooth: "best",
+
+    // MATLAB caxis([zmin zmax])
+    zmin: zmin,
+    zmax: zmax,
+
+    // NaN => transparent; set background white in layout
+    colorbar: { title: cbarLabel },
+    hovertemplate: "t=%{x}<br>V=%{y}<br>z=%{z}<extra></extra>",
+  };
+
+  const contour = {
+    type: "contour",
+    x: times,
+    y: voltages,
+    z: Zdisp,
+
+    ncontours: levelsN,
+    contours: { coloring: "lines" },
+    line: { width: 0.8 },
+    colorscale: "Rainbow",   // rainbow contour
+    showscale: false,
+    hoverinfo: "skip",
+  };
+
+  const layout = {
+    title: "Statistical Eye (MATLAB-style Jet Heatmap + Rainbow Contour)",
+    paper_bgcolor: "white",
+    plot_bgcolor: "white",
+    xaxis: { title: `Time (${timeUnit})` + (shift0 ? ", shifted" : "") },
+    yaxis: { title: "Voltage (V)" },
+    margin: { l: 70, r: 30, t: 60, b: 60 },
+  };
+
+  Plotly.newPlot("plot", [heat, contour], layout, { responsive: true });
+}
+
+document.getElementById("render").addEventListener("click", async () => {
+  const fileEl = document.getElementById("file");
+  if (!fileEl.files || fileEl.files.length === 0) {
+    alert("CSV 파일을 선택하세요.");
+    return;
+  }
+  const file = fileEl.files[0];
+  const text = await file.text();
+  try {
+    await renderEyeFromText(text);
+  } catch (e) {
+    console.error(e);
+    alert(String(e));
+  }
+});
+</script>
+</body>
+</html>
